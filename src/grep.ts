@@ -2,8 +2,8 @@ import { execFile, spawn } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead, truncateLine } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_GREP_LIMIT, GREP_MAX_LINE_LENGTH, RIPGREP_CHUNK_SIZE, RIPGREP_MAX_ARG_BYTES } from "./constants.ts";
-import { getRepoFileText, throwIfAborted } from "./github.ts";
+import { DEFAULT_GREP_LIMIT, REST_SCAN_BUDGET, GREP_MAX_LINE_LENGTH, RIPGREP_CHUNK_SIZE, RIPGREP_MAX_ARG_BYTES } from "./constants.ts";
+import { getRepoFileBytes, throwIfAborted } from "./github.ts";
 import { readSnapshotTextFile, resolveSnapshotPath } from "./snapshot.ts";
 import {
 	basenamePath,
@@ -65,6 +65,12 @@ export async function grepRepoSnapshot(
 	});
 }
 
+function grepLines(text: string): string[] {
+	const lines = normalizeNewlines(text).split("\n");
+	// A terminator closes the preceding line; it doesn't start another one.
+	if (lines.at(-1) === "") lines.pop();
+	return lines;
+}
 export async function grepRepoViaGitHubRest(
 	repo: GitHubRepo,
 	ref: string,
@@ -83,11 +89,17 @@ export async function grepRepoViaGitHubRest(
 	let matchCount = 0;
 	let matchLimitReached = false;
 	let linesTruncated = false;
+	let remaining = REST_SCAN_BUDGET;
+	const charge = () => {
+		if (remaining-- <= 0) throw new Error("REST scan budget exceeded. Narrow path/glob or retry with strategy=archive.");
+	};
+	if (filesToScan.length > remaining) throw new Error("Too many files. Narrow path/glob or retry with strategy=archive.");
 	for (const filePath of filesToScan) {
 		throwIfAborted(signal);
-		const fileText = await getRepoFileText(repo, ref, filePath, signal);
+		const fileText = (await getRepoFileBytes(repo, ref, filePath, signal, charge)).toString("utf8");
+		throwIfAborted(signal);
 		if (looksBinary(fileText)) continue;
-		const lines = normalizeNewlines(fileText).split("\n");
+		const lines = grepLines(fileText);
 		for (let index = 0; index < lines.length; index++) {
 			if (index % SCAN_YIELD_INTERVAL === 0) await yieldScanProgress(signal);
 			if (!matchLine(lines[index])) continue;
@@ -346,7 +358,7 @@ export async function grepSnapshotWithJavaScript(
 		throwIfAborted(signal);
 		const fileText = await readScannableSnapshotTextFile(snapshot.path, filePath, signal);
 		if (fileText === null || looksBinary(fileText)) continue;
-		const lines = normalizeNewlines(fileText).split("\n");
+		const lines = grepLines(fileText);
 		for (let index = 0; index < lines.length; index++) {
 			if (index % SCAN_YIELD_INTERVAL === 0) await yieldScanProgress(signal);
 			if (!matchLine(lines[index])) continue;
@@ -379,7 +391,7 @@ export async function formatSnapshotGrepOutput(
 		if (!lines) {
 			const fileText = await readScannableSnapshotTextFile(snapshotPath, match.filePath, signal);
 			if (fileText === null) continue;
-			lines = normalizeNewlines(fileText).split("\n");
+			lines = grepLines(fileText);
 			fileCache.set(match.filePath, lines);
 		}
 		const displayPath = grepTarget.isDirectorySearch

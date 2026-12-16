@@ -9,11 +9,12 @@ import { pipeline } from "node:stream/promises";
 import {
 	REPO_CACHE_COMPLETE_MARKER,
 } from "./constants.ts";
-import { fetchRepoCommitSha, getRepoCommitSha, githubFetch, repoKey, resolveRepoRef } from "./github.ts";
+import { fetchRepoCommitSha, getRepoCommitSha, githubFetch, resolveRepoRef } from "./github.ts";
 import { formatDirectoryListOutput } from "./output.ts";
 import { compareCaseInsensitive, stripUndefined } from "./path-utils.ts";
 import {
 	getRefRefreshMs,
+	getRepoCacheRoot, acquireActivity, prepareRepo, withActivity, withCreationLock,
 	getRepoSnapshotPath,
 	looksLikeCommitSha,
 	pathExists,
@@ -27,26 +28,30 @@ import {
 import type { CachedRepoState, GitHubRepo, GitHubTreeEntry, GitHubTreeResponse, RepoSnapshot } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
-const repoSnapshotCache = new Map<string, Promise<RepoSnapshot>>();
 const SNAPSHOT_POINTER_SUFFIX = ".snapshot.json";
 const SNAPSHOT_GENERATION_INFIX = ".snapshot-";
 const SNAPSHOT_GENERATION_SUFFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+type SnapshotHit = Omit<CachedRepoState, "tree">;
+
 export async function getCachedRepoState(repo: GitHubRepo, ref?: string, signal?: AbortSignal): Promise<CachedRepoState | null> {
+	const state = await lookupSnapshot(repo, ref, signal);
+	return state && { ...state, tree: await getOrCreateSnapshotTree(repo, state.commit, state.snapshot.path, signal) };
+}
+
+export async function lookupSnapshot(repo: GitHubRepo, ref?: string, signal?: AbortSignal): Promise<SnapshotHit | null> {
 	signal?.throwIfAborted();
 	const requestedRef = ref?.trim() || (await readRepoMetadataCache(repo))?.defaultBranch;
 	if (!requestedRef) return null;
 	const refCache = looksLikeCommitSha(requestedRef) ? null : await readRepoRefCache(repo, requestedRef);
 	const commit = looksLikeCommitSha(requestedRef) ? requestedRef : refCache?.commit;
-	if (!commit) return null;
+	if (!commit || !looksLikeCommitSha(commit)) return null;
 	const cachePath = getRepoSnapshotPath(repo, commit);
 	const snapshotPath = await findCompleteSnapshotPath(commit, cachePath);
 	if (!snapshotPath) return null;
-	const tree = await getOrCreateSnapshotTree(repo, commit, snapshotPath, signal);
 	return {
 		ref: requestedRef,
 		commit,
-		tree,
 		snapshot: { path: snapshotPath, commit },
 		refUpdatedAt: refCache?.updatedAt ?? 0,
 	};
@@ -62,23 +67,15 @@ export async function getRepoStateWithSnapshot(repo: GitHubRepo, ref?: string, s
 	return { ref: requestedRef, commit, tree, snapshot, refUpdatedAt: Date.now() };
 }
 
-export function prefetchRepoSnapshot(repo: GitHubRepo, ref?: string, options: { forceRefresh?: boolean } = {}): void {
-	void (async () => {
-		const requestedRef = await resolveRepoRef(repo, ref);
-		const commit = options.forceRefresh ? await fetchRepoCommitSha(repo, requestedRef) : await getRepoCommitSha(repo, requestedRef);
-		const snapshot = await getRepoSnapshot(repo, commit);
-		await getOrCreateSnapshotTree(repo, commit, snapshot.path);
-	})().catch(() => undefined);
-}
-
-export function refreshCachedRepoStateInBackground(repo: GitHubRepo, state: CachedRepoState): void {
+export async function refreshCachedRepoStateInBackground(repo: GitHubRepo, state: SnapshotHit): Promise<void> {
 	if (looksLikeCommitSha(state.ref)) return;
 	if (Date.now() - state.refUpdatedAt < getRefRefreshMs()) return;
-	prefetchRepoSnapshot(repo, state.ref, { forceRefresh: true });
+	const release = await acquireActivity(getRepoCacheRoot());
+	void fetchRepoCommitSha(repo, state.ref).finally(release).catch(() => undefined);
 }
 
 export async function listRepoSnapshot(
-	state: CachedRepoState,
+	state: SnapshotHit,
 	path: string,
 	limit?: number,
 	signal?: AbortSignal,
@@ -109,27 +106,21 @@ export async function listRepoSnapshot(
 
 export async function getRepoSnapshot(repo: GitHubRepo, commitSha: string, signal?: AbortSignal): Promise<RepoSnapshot> {
 	signal?.throwIfAborted();
-	if (signal) return createRepoSnapshot(repo, commitSha, signal);
-	const key = `${repoKey(repo)}@${commitSha}`;
-	let cached = repoSnapshotCache.get(key);
-	if (!cached) {
-		cached = createRepoSnapshot(repo, commitSha, signal).catch(error => {
-			repoSnapshotCache.delete(key);
-			throw error;
-		});
-		repoSnapshotCache.set(key, cached);
-	}
-	return cached;
+	const commit = commitSha.toLowerCase();
+	return withActivity(getRepoCacheRoot(), async () => {
+		await prepareRepo(repo);
+		// The low-level creator checks the on-disk pointer again after admission.
+		return withCreationLock(repo, commit, signal, () => createRepoSnapshot(repo, commit, signal));
+	});
 }
 
 export async function getOrCreateSnapshotTree(repo: GitHubRepo, commitSha: string, snapshotPath: string, signal?: AbortSignal): Promise<GitHubTreeResponse> {
 	signal?.throwIfAborted();
-	const cachedTree = await readRepoTreeCache(repo, commitSha);
+	const cachedTree = await readRepoTreeCache(repo, commitSha, true);
 	signal?.throwIfAborted();
-	if (cachedTree) return cachedTree;
-	const tree = await generateSnapshotTree(snapshotPath, signal);
-	await writeRepoTreeCache(repo, commitSha, tree);
-	return tree;
+	if (cachedTree && !cachedTree.truncated) return cachedTree;
+	// An index reconstructed from a public directory is not proof of ownership.
+	return generateSnapshotTree(snapshotPath, signal);
 }
 
 export async function generateSnapshotTree(snapshotPath: string, signal?: AbortSignal): Promise<GitHubTreeResponse> {
@@ -169,18 +160,20 @@ export async function createRepoSnapshot(repo: GitHubRepo, commitSha: string, si
 		await execFileAsync("tar", ["-xzf", archivePath, "-C", extractPath, "--strip-components=1"], { signal });
 		signal?.throwIfAborted();
 		await writeCompleteMarker(extractPath, commitSha);
-		const snapshot = await publishSnapshot(commitSha, extractPath, cachePath);
-		await getOrCreateSnapshotTree(repo, commitSha, snapshot.path, signal).catch(error => {
-			if (signal?.aborted) throw error;
-		});
-		return snapshot;
+		const tree = await generateSnapshotTree(extractPath, signal);
+		signal?.throwIfAborted();
+		await writeRepoTreeCache(repo, commitSha, tree, true);
+		signal?.throwIfAborted();
+		return await publishSnapshot(commitSha, extractPath, cachePath);
 	} finally {
 		await rm(tempDir, { recursive: true, force: true });
 	}
 }
 
-async function isCompleteSnapshot(cachePath: string): Promise<boolean> {
-	return pathExists(join(cachePath, REPO_CACHE_COMPLETE_MARKER));
+async function isCompleteSnapshot(cachePath: string, commitSha: string): Promise<boolean> {
+	const marker = join(cachePath, REPO_CACHE_COMPLETE_MARKER);
+	if (!await pathExists(marker)) return false;
+	return (await lstat(cachePath)).isDirectory() && (await lstat(marker)).isFile() && (await readFile(marker, "utf8")) === commitSha;
 }
 
 // The marker name is reserved by the cache: an archive entry, directory, or symlink must not
@@ -209,9 +202,9 @@ async function findCompleteSnapshotPath(commitSha: string, cachePath: string): P
 	const generation = pointer?.generation;
 	if (isSnapshotGenerationFor(commitSha, generation)) {
 		const generationPath = join(dirname(cachePath), generation);
-		if (await isCompleteSnapshot(generationPath)) return generationPath;
+		if (await isCompleteSnapshot(generationPath, commitSha)) return generationPath;
 	}
-	return (await isCompleteSnapshot(cachePath)) ? cachePath : null;
+	return (await isCompleteSnapshot(cachePath, commitSha)) ? cachePath : null;
 }
 
 function getSnapshotPointerPath(cachePath: string): string {

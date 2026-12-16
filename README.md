@@ -2,7 +2,10 @@
 
 Read GitHub repositories as if they were local in Pi.
 
-Maintained by [ZeR020](https://github.com/ZeR020).
+[![npm version](https://img.shields.io/npm/v/@zer020/pi-repos)](https://www.npmjs.com/package/@zer020/pi-repos)
+[![Monthly npm downloads](https://img.shields.io/npm/dm/@zer020/pi-repos)](https://www.npmjs.com/package/@zer020/pi-repos)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+[![Pi Packages](https://img.shields.io/badge/Pi-Packages-8b5cf6)](https://pi.dev/packages/@zer020/pi-repos)
 
 `pi-repos` gives agents a small set of repository tools for finding GitHub repos, searching code examples, listing files, reading code, finding files by glob, and grepping source. It uses GitHub APIs plus a local archive cache so repeated reads/searches are fast without cloning into your current project.
 
@@ -13,7 +16,13 @@ Maintained by [ZeR020](https://github.com/ZeR020).
 
 ## Installation
 
-Install from GitHub:
+Install from npm:
+
+```bash
+pi install npm:@zer020/pi-repos
+```
+
+Or install from GitHub:
 
 ```bash
 pi install git:github.com/ZeR020/pi-repos
@@ -70,6 +79,18 @@ The extension reads these optional environment variables:
 | `PI_REPOS_CACHE_DIR` | Cache root for downloaded repository archives. Defaults to `~/.cache/pi-repos`. |
 | `PI_REPOS_REF_REFRESH_MS` | How long cached ref-to-commit lookups are considered fresh. Defaults to 5 minutes. |
 
+## Caching and local commands
+
+List and find use Git metadata on a miss. Read fetches only the requested file and uses Pi's native reader. No file contents are persisted by these requests. Missing or truncated metadata produces an explicit error rather than a partial search. Only `repo_grep` downloads full archives:
+
+- `auto` (default) reuses a warm archive. Cold filtered searches scan up to five candidate files via REST; broader searches use an archive. Unfiltered repository searches go straight to the archive. Archive failures can fall back to a bounded REST scan.
+- `files` uses REST only. The scan allows 20 file requests including raw retries, excluding ref/tree lookups. Narrow the path/glob or use `archive` if over budget.
+- `archive` requires a complete snapshot; acquisition errors are reported.
+
+`/pi-repos` shows usage. `/pi-repos cache` reports verified logical bytes, duplicates and largest repositories. `/pi-repos clear` confirms the target and refuses busy or changed caches. A separate confirmation includes verified legacy artifacts **only after all older clients stop**. Both commands use Pi's UI and local filesystem, without model or GitHub calls. No automatic expiry or eviction: different commits accumulate until cleared. Ref freshness only controls branch updates.
+
+Use a private, absolute, canonical local cache directory (no symlink ancestors, home itself or filesystem roots). New data uses `.pi-repos-v1`; the previous `github` layout is not silently migrated. Unknown files and snapshots without matching completion and tree evidence are skipped. Clear never removes the root. Do not modify the directory while clearing. Coordination requires local atomic directory creation and cooperating clients, not network mounts. A crash may leave private staging or markers. If busy persists, stop all clients using that root, verify no work is running, then remove only confirmed abandoned empty `activity-*`, `create-*` or `clear` directories in `.pi-repos-control` before retrying. Locks are never stolen based on age.
+
 ## Support
 
 Report problems or request changes in [GitHub issues](https://github.com/ZeR020/pi-repos/issues).
@@ -90,18 +111,18 @@ Pull requests and pushes to `main` run the same checks on Node 22 and 24 in GitH
 
 ## Releases
 
-Releases are GitHub releases built from matching `vMAJOR.MINOR.PATCH` tags. Nothing is published to npm.
+Matching `vMAJOR.MINOR.PATCH` tags release the same verified tarball on GitHub and npm as `@zer020/pi-repos`. The repository's `NPM_TOKEN` Actions secret must have publish access to the `@zer020` scope.
 
 1. Set `version` in `package.json` and refresh the lockfile with `npm install --package-lock-only --ignore-scripts`.
 2. Merge the version change to `main`.
 3. Tag that commit and push the tag:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
-`.github/workflows/release.yml` then checks that the tag equals `v` plus the package version and that the tagged commit is reachable from `main`, and runs typecheck, tests, the dependency audit, and the packaged-file validation on both Node 22 and Node 24. The release job only runs after every verification leg succeeds; as the only job granted write access, it then creates the GitHub release from the `npm pack` tarball and a `SHA256SUMS` checksum file.
+`.github/workflows/release.yml` checks the tag, package identity, lockfile and ancestry on `main`, then runs typecheck, tests, the dependency audit and package validation on Node 22 and 24. After both legs pass, Actions verifies the Node 24 tarball and checksum, publishes that tarball to npm with scripts disabled, and attaches it and `SHA256SUMS` to the GitHub release.
 
 ## Notes
 

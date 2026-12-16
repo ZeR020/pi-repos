@@ -40,6 +40,24 @@ function commit(root: string, env: Record<string, string>, contents: string): st
 	throw new Error("unreachable");
 }
 
+test("release guard rejects a foreign package, repository or inconsistent lockfile", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-repos-identity-"));
+	try {
+		const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+		const lock = JSON.parse(readFileSync(join(repoRoot, "package-lock.json"), "utf8"));
+		assert.equal(pkg.name, "@zer020/pi-repos");
+		for (const [manifest, lockfile] of [
+			[{ ...pkg, name: "pi-repos" }, lock], [{ ...pkg, repository: { url: "https://example.com/wrong" } }, lock],
+			[pkg, { ...lock, version: "1.0.0" }], [pkg, { ...lock, packages: { "": { name: "foreign", version: pkg.version } } }],
+		]) {
+			writeFileSync(join(root, "package.json"), JSON.stringify(manifest));
+			writeFileSync(join(root, "package-lock.json"), JSON.stringify(lockfile));
+			const result = run([guards, "tag", `v${packageVersion}`], root);
+			assert.equal(result.status, 1, result.stderr);
+			assert.match(result.stderr, /identity|lockfile/i);
+		}
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
 test("tag guard accepts the tag matching the package version", () => {
 	const result = run([guards, "tag", `v${packageVersion}`], repoRoot);
 	assert.equal(result.status, 0, result.stderr);

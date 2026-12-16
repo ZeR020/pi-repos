@@ -1,14 +1,17 @@
-import { createReadToolDefinition, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createReadToolDefinition, detectSupportedImageMimeTypeFromFile, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { DEFAULT_FIND_LIMIT, DEFAULT_REPO_READ_LIMIT } from "./constants.ts";
-import { getRepoCommitSha, getRepoFileText, getRepoTree, githubJson, parseRepoInput, parseRepoLocatorInput, repoKey, resolveRepoRef } from "./github.ts";
+import { getRepoCacheRoot, withActivity, prepareRepo } from "./store.ts";
+import { AUTO_FILE_LIMIT, DEFAULT_FIND_LIMIT, DEFAULT_REPO_READ_LIMIT } from "./constants.ts";
+import { getRepoCommitSha, directoryEntries, getRepoFileBytes, getRepoTree, githubJson, parseRepoInput, parseRepoLocatorInput, repoKey, resolveRepoRef } from "./github.ts";
 import { grepRepoSnapshot, grepRepoViaGitHubRest, validateGrepPattern } from "./grep.ts";
-import { formatCodeSearchOutput, formatDirectoryListOutput, formatPathListOutput, formatReadOutput, formatRepoSearchDescription } from "./output.ts";
+import { formatCodeSearchOutput, formatDirectoryListOutput, formatPathListOutput, formatRepoSearchDescription } from "./output.ts";
 import {
 	assertDirectoryPath,
 	compareCaseInsensitive,
 	createGlobMatcher,
-	encodePath,
 	formatNumber,
 	isUnderPath,
 	normalizeRepoPath,
@@ -17,15 +20,15 @@ import {
 	stripUndefined,
 } from "./path-utils.ts";
 import {
-	getCachedRepoState,
+	getOrCreateSnapshotTree,
 	getRepoStateWithSnapshot,
 	listRepoSnapshot,
-	prefetchRepoSnapshot,
+	lookupSnapshot,
 	refreshCachedRepoStateInBackground,
 	resolveSnapshotPath,
 	UnsafeRepoPathError,
 } from "./snapshot.ts";
-import type { GitHubCodeSearchResponse, GitHubContentFile, GitHubContentObject, GitHubContentsDirectory, GitHubRepo, GitHubRepoSearchResponse } from "./types.ts";
+import type { GitHubCodeSearchResponse, GitHubRepo, GitHubRepoSearchResponse, GitHubTreeResponse } from "./types.ts";
 import {
 	formatCompactTextResult,
 	formatRepoCodeSearchCall,
@@ -41,6 +44,19 @@ import {
 } from "./render.ts";
 
 type RepoPathParams = { repo: string; ref?: string; path?: string };
+
+// An uncached branch or tag can still point to an already downloaded commit.
+async function resolveForTool(repo: GitHubRepo, ref: string | undefined, signal?: AbortSignal, filesOnly = false) {
+	const hit = filesOnly ? null : await lookupSnapshot(repo, ref, signal);
+	if (hit) {
+		await refreshCachedRepoStateInBackground(repo, hit);
+		return { ref: hit.ref, commit: hit.commit, state: hit };
+	}
+	const requested = await resolveRepoRef(repo, ref, signal);
+	const commit = await getRepoCommitSha(repo, requested, signal);
+	const resolved = filesOnly || requested === commit ? null : await lookupSnapshot(repo, commit, signal);
+	return { ref: requested, commit, state: resolved && { ...resolved, ref: requested, refUpdatedAt: Date.now() } };
+}
 
 function resolveRepoPathParams(params: RepoPathParams): { repo: GitHubRepo; ref?: string; path: string } {
 	const locator = parseRepoLocatorInput(params.repo);
@@ -68,8 +84,7 @@ const repoFindTool = defineTool({
 	name: "repo_find",
 	label: "Repo Find",
 	description: "Find GitHub repositories by query.",
-	promptSnippet: "Find candidate GitHub repositories for a library, tool, or codebase.",
-	promptGuidelines: ["Use repo_find when the user wants to discover a GitHub repository to inspect."],
+	promptSnippet: "Discover GitHub repositories.",
 	parameters: Type.Object({
 		query: Type.String({ description: "Repository search query." }),
 		limit: Type.Optional(Type.Number({ minimum: 1, maximum: 20, description: "Maximum number of repositories." })),
@@ -104,16 +119,15 @@ const repoCodeSearchTool = defineTool({
 	name: "repo_code_search",
 	label: "Repo Code Search",
 	description: "Search code across GitHub repositories and return matching files with text-match snippets.",
-	promptSnippet: "Search GitHub code across repositories for examples, APIs, symbols, or implementation patterns.",
+	promptSnippet: "Find code examples across GitHub.",
 	promptGuidelines: [
-		"Use repo_code_search when the user asks to find examples or inspiration across open source GitHub projects.",
-		"Use repo_code_search with repo, language, or path filters when a broad search returns noisy results.",
+		"Narrow repo_code_search with repo, language or path.",
 	],
 	parameters: Type.Object({
 		query: Type.String({ description: "GitHub code search query terms. May include GitHub search qualifiers." }),
-		repo: Type.Optional(Type.String({ description: "Optional repository filter as owner/name or GitHub URL." })),
-		language: Type.Optional(Type.String({ description: "Optional language qualifier, for example TypeScript, Go, or Rust." })),
-		path: Type.Optional(Type.String({ description: "Optional path qualifier to narrow results, for example src or examples." })),
+		repo: Type.Optional(Type.String({ description: "owner/name or GitHub URL." })),
+		language: Type.Optional(Type.String({ description: "Language qualifier, e.g. Go." })),
+		path: Type.Optional(Type.String({ description: "Path qualifier, e.g. src." })),
 		limit: Type.Optional(Type.Number({ minimum: 1, maximum: 50, description: "Maximum number of code results." })),
 	}),
 	async execute(_toolCallId, params, signal) {
@@ -154,11 +168,10 @@ const repoCodeSearchTool = defineTool({
 const repoListTool = defineTool({
 	name: "repo_list",
 	label: "Repo List",
-	description: "List one directory in a remote GitHub repository, like local ls.",
-	promptSnippet: "List one remote GitHub directory like a local ls call.",
+	description: "List one GitHub directory.",
+	promptSnippet: "List a GitHub directory.",
 	promptGuidelines: [
-		"Use repo_list instead of fetching GitHub HTML when you need to inspect a repository directory.",
-		"Omit path to list the repo root, then call repo_list again for specific subdirectories as needed.",
+		"Prefer repo_list over GitHub HTML; omit path for root.",
 	],
 	parameters: Type.Object({
 		repo: Type.String({ description: "Repository as owner/name or GitHub URL. Blob/tree URLs may include ref and path." }),
@@ -169,27 +182,10 @@ const repoListTool = defineTool({
 	async execute(_toolCallId, params, signal) {
 		signal?.throwIfAborted();
 		const { repo, ref, path } = resolveRepoPathParams(params);
-		const cachedState = await getCachedRepoState(repo, ref, signal);
-		if (cachedState) {
-			refreshCachedRepoStateInBackground(repo, cachedState);
-			return await listRepoSnapshot(cachedState, path, params.limit, signal);
-		}
-
-		const resolvedRef = await resolveRepoRef(repo, ref, signal);
-		prefetchRepoSnapshot(repo, resolvedRef);
-		const refQuery = resolvedRef ? `?ref=${encodeURIComponent(resolvedRef)}` : "";
-		const encodedPath = path ? `/${encodePath(path)}` : "";
-		const result = await githubJson<GitHubContentsDirectory | GitHubContentObject>(
-			`/repos/${repo.owner}/${repo.name}/contents${encodedPath}${refQuery}`,
-			"application/vnd.github.object+json",
-			undefined,
-			signal,
-		);
-		const asFile = result as Partial<GitHubContentFile>;
-		if (asFile.type === "file") {
-			throw new Error(`${path || "/"} is a file. Use repo_read instead.`);
-		}
-		const entries = (Array.isArray(result) ? result : result.entries ?? []).slice();
+		const { ref: resolvedRef, commit, state } = await resolveForTool(repo, ref, signal);
+		if (state) return listRepoSnapshot(state, path, params.limit, signal);
+		const children = await directoryEntries(repo, commit, path, signal);
+		const entries = children.map(entry => ({ name: entry.path, type: entry.type === "tree" ? "dir" : "file" }));
 		const output = formatDirectoryListOutput(entries, params.limit);
 		return {
 			content: [{ type: "text", text: output.text }],
@@ -211,12 +207,23 @@ const repoListTool = defineTool({
 	},
 });
 
+// Pi exposes its image detector only for files. Probe possible image headers in private scratch.
+async function imageMime(bytes: Buffer) {
+	if (![0xff, 0x89, 71, 82, 66].includes(bytes[0])) return undefined;
+	const dir = await mkdtemp(join(tmpdir(), "pi-repos-mime-"));
+	try {
+		const file = join(dir, "header");
+		await writeFile(file, bytes.subarray(0, 4100), { flag: "wx" });
+		return (await detectSupportedImageMimeTypeFromFile(file)) ?? undefined;
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
 const repoReadTool = defineTool({
 	name: "repo_read",
 	label: "Repo Read",
-	description: `Read a file from a remote GitHub repository, like local read. Uses a cached archive when possible. Defaults to ${DEFAULT_REPO_READ_LIMIT} lines; use offset/limit to continue or request a different range. Text output is still capped at ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB.`,
-	promptSnippet: "Read a file from a remote GitHub repository like a local file read.",
-	promptGuidelines: ["Use repo_read when you know the repository file path you want to inspect."],
+	description: `Read a GitHub file. Page with offset/limit; text capped at ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB.`,
+	promptSnippet: "Read a known GitHub file path.",
 	parameters: Type.Object({
 		repo: Type.String({ description: "Repository as owner/name or GitHub URL. Blob URLs may include ref and path." }),
 		path: Type.Optional(Type.String({ description: "File path inside the repository. Optional when repo is a GitHub blob URL." })),
@@ -229,14 +236,9 @@ const repoReadTool = defineTool({
 		const { repo, ref, path } = resolveRepoPathParams(params);
 		if (!path) throw new Error("path is required");
 		const effectiveLimit = params.limit ?? DEFAULT_REPO_READ_LIMIT;
-		let state = await getCachedRepoState(repo, ref, signal);
-		try {
-			if (!state) {
-				onUpdate?.({ content: [{ type: "text", text: "Preparing cached GitHub archive..." }], details: {} });
-				state = await getRepoStateWithSnapshot(repo, ref, signal);
-			} else {
-				refreshCachedRepoStateInBackground(repo, state);
-			}
+		const { ref: resolvedRef, commit, state } = await resolveForTool(repo, ref, signal);
+		let fallbackReason: string | undefined;
+		if (state) try {
 			const absolutePath = await resolveSnapshotPath(state.snapshot.path, path);
 			const readTool = createReadToolDefinition(state.snapshot.path);
 			const result = await readTool.execute(
@@ -258,17 +260,20 @@ const repoReadTool = defineTool({
 			};
 		} catch (error) {
 			if (signal?.aborted || error instanceof UnsafeRepoPathError) throw error;
-			const fallbackReason = error instanceof Error ? error.message : String(error);
-			onUpdate?.({ content: [{ type: "text", text: "Cached archive unavailable; falling back to GitHub REST file read..." }], details: {} });
-			const resolvedRef = state?.ref ?? await resolveRepoRef(repo, ref, signal);
-			prefetchRepoSnapshot(repo, resolvedRef);
-			const text = await getRepoFileText(repo, resolvedRef, path, signal);
-			const output = formatReadOutput(text, params.offset, effectiveLimit);
-			return {
-				content: [{ type: "text", text: output.text }],
-				details: stripUndefined({ backend: "github-rest", path, ref: resolvedRef, truncation: output.truncation, fallbackReason }),
-			};
+			fallbackReason = error instanceof Error ? error.message : String(error);
 		}
+		const parts = path.split("/");
+		const name = parts.pop();
+		const entries = await directoryEntries(repo, commit, parts.join("/"), signal);
+		const file = entries.find(entry => entry.path === name);
+		if (!file) throw new Error(`Path not found: ${path}`);
+		if (file.type !== "blob" || !["100644", "100755"].includes(file.mode ?? "")) throw new UnsafeRepoPathError(path);
+		const bytes = await getRepoFileBytes(repo, commit, path, signal);
+		const reader = createReadToolDefinition(ctx.cwd, { operations: {
+			access: async () => {}, readFile: async () => bytes, detectImageMimeType: () => imageMime(bytes),
+		} });
+		const result = await reader.execute(toolCallId, { path: "remote", offset: params.offset, limit: effectiveLimit }, signal, onUpdate, ctx);
+		return { ...result, details: stripUndefined({ ...getDetails(result), backend: "github-rest", path, ref: resolvedRef, commit, fallbackReason }) };
 	},
 	renderCall(args, theme, context) {
 		return renderText(context.lastComponent, formatRepoReadCall(args, theme));
@@ -281,11 +286,10 @@ const repoReadTool = defineTool({
 const repoFindFilesTool = defineTool({
 	name: "repo_find_files",
 	label: "Repo Find Files",
-	description: "Find files in a remote GitHub repository by glob pattern, like local find.",
-	promptSnippet: "Find remote repository files by glob pattern like a local find call.",
+	description: "Find GitHub files recursively by glob.",
+	promptSnippet: "Glob GitHub files recursively.",
 	promptGuidelines: [
-		"Use repo_find_files when you need to discover files by pattern inside a remote repository.",
-		"Use repo_list for one directory and repo_find_files for recursive file discovery.",
+		"Use repo_list for one directory, repo_find_files for recursive discovery.",
 	],
 	parameters: Type.Object({
 		repo: Type.String({ description: "Repository as owner/name or GitHub URL. Tree URLs may include ref and path." }),
@@ -297,11 +301,8 @@ const repoFindFilesTool = defineTool({
 	async execute(_toolCallId, params, signal) {
 		signal?.throwIfAborted();
 		const { repo, ref: requestedRef, path: searchPath } = resolveRepoPathParams(params);
-		const cachedState = await getCachedRepoState(repo, requestedRef, signal);
-		const ref = cachedState?.ref ?? await resolveRepoRef(repo, requestedRef, signal);
-		if (cachedState) refreshCachedRepoStateInBackground(repo, cachedState);
-		else prefetchRepoSnapshot(repo, ref);
-		const tree = cachedState?.tree ?? (await getRepoTree(repo, ref, signal)).tree;
+		const { ref, commit, state: cachedState } = await resolveForTool(repo, requestedRef, signal);
+		const tree = cachedState ? await getOrCreateSnapshotTree(repo, commit, cachedState.snapshot.path, signal) : (await getRepoTree(repo, commit, signal)).tree;
 		assertDirectoryPath(tree, searchPath);
 		const matcher = createGlobMatcher(params.pattern);
 		const effectiveLimit = params.limit ?? DEFAULT_FIND_LIMIT;
@@ -342,15 +343,15 @@ const repoFindFilesTool = defineTool({
 const repoGrepTool = defineTool({
 	name: "repo_grep",
 	label: "Repo Grep",
-	description: "Search file contents inside a remote GitHub repository using a cached archive and local grep when possible.",
-	promptSnippet: "Search remote repository file contents by pattern like a local grep call.",
+	description: "Search file contents in one GitHub repository.",
+	promptSnippet: "Grep a GitHub repository.",
 	promptGuidelines: [
-		"Use repo_grep to search remote repository contents instead of GitHub HTML or broad web search.",
-		"Use path to scope to one file or directory, and use glob to narrow which files are scanned.",
+		"Prefer repo_grep over web search for repository contents; scope with path or glob.",
 	],
 	parameters: Type.Object({
 		repo: Type.String({ description: "Repository as owner/name or GitHub URL. Blob/tree URLs may include ref and path." }),
 		pattern: Type.String({ description: "Search pattern (regex or literal string)." }),
+		strategy: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("files"), Type.Literal("archive")], { description: "Auto (default), bounded file requests, or full archive." })),
 		ref: Type.Optional(Type.String({ description: "Branch, tag, or commit SHA." })),
 		path: Type.Optional(Type.String({ description: "Directory or file to search (default: repo root)." })),
 		glob: Type.Optional(Type.String({ description: "Filter files by glob pattern, for example *.ts or **/*.spec.ts." })),
@@ -363,29 +364,42 @@ const repoGrepTool = defineTool({
 		signal?.throwIfAborted();
 		const { repo, ref, path } = resolveRepoPathParams(params);
 		validateGrepPattern(params.pattern, Boolean(params.literal), Boolean(params.ignoreCase));
-		const cachedState = await getCachedRepoState(repo, ref, signal);
-		let state = cachedState;
-		try {
-			if (!state) {
-				onUpdate?.({ content: [{ type: "text", text: "Preparing cached GitHub archive..." }], details: {} });
-				state = await getRepoStateWithSnapshot(repo, ref, signal);
-			} else {
-				refreshCachedRepoStateInBackground(repo, state);
+		const strategy = params.strategy ?? "auto";
+		const { ref: requestedRef, commit, state: hit } = await resolveForTool(repo, ref, signal, strategy === "files");
+		const cached = hit && { ...hit, tree: await getOrCreateSnapshotTree(repo, commit, hit.snapshot.path, signal) };
+		const matcher = params.glob ? createGlobMatcher(params.glob) : null;
+		function select(tree: GitHubTreeResponse) {
+			const grepTarget = resolveGrepTarget(tree, path);
+			const filesToScan = grepTarget.files.filter(file => !matcher || matcher(relativeToPath(file, grepTarget.filterBase))).sort(compareCaseInsensitive);
+			return { grepTarget, filesToScan };
+		}
+		let remote: GitHubTreeResponse | undefined;
+		const scan = async (reason?: string) => {
+			remote ??= (await getRepoTree(repo, commit, signal)).tree;
+			const { grepTarget, filesToScan } = select(remote);
+			const links = new Set(remote.tree.filter(entry => entry.mode === "120000").map(entry => entry.path));
+			for (const file of filesToScan) {
+				if (links.has(file) || file.split(/[\\/]/).includes("..")) throw new UnsafeRepoPathError(file);
 			}
+			return grepRepoViaGitHubRest(repo, commit, path, grepTarget, filesToScan, params, reason, signal);
+		};
+		if (strategy === "files") return scan();
+		if (!cached && strategy === "auto" && (path || params.glob)) {
+			remote = (await getRepoTree(repo, commit, signal)).tree;
+			if (select(remote).filesToScan.length <= AUTO_FILE_LIMIT) return scan();
+		}
+		try {
+			if (!cached) onUpdate?.({ content: [{ type: "text", text: "Preparing cached GitHub archive..." }], details: {} });
+			const state = cached ?? await getRepoStateWithSnapshot(repo, commit, signal);
 			await resolveSnapshotPath(state.snapshot.path, path);
-			const normalizedPath = path;
-			const grepTarget = resolveGrepTarget(state.tree, normalizedPath);
-			const fileMatcher = params.glob ? createGlobMatcher(params.glob) : null;
-			const filesToScan = grepTarget.files
-				.filter(filePath => !fileMatcher || fileMatcher(relativeToPath(filePath, grepTarget.filterBase)))
-				.sort(compareCaseInsensitive);
+			const { grepTarget, filesToScan } = select(state.tree);
 			const result = await grepRepoSnapshot(state.snapshot, params, grepTarget, filesToScan, signal);
 			return {
 				content: [{ type: "text", text: result.output }],
 				details: stripUndefined({
 					backend: result.backend,
-					path: normalizedPath || "/",
-					ref: state.ref,
+					path: path || "/",
+					ref: requestedRef,
 					commit: state.commit,
 					matches: result.matchCount,
 					cachePath: result.cachePath,
@@ -396,19 +410,8 @@ const repoGrepTool = defineTool({
 				}),
 			};
 		} catch (error) {
-			if (signal?.aborted || error instanceof UnsafeRepoPathError) throw error;
-			const fallbackReason = error instanceof Error ? error.message : String(error);
-			onUpdate?.({ content: [{ type: "text", text: "Cached archive unavailable; falling back to GitHub REST scan..." }], details: {} });
-			const requestedRef = state?.ref ?? await resolveRepoRef(repo, ref, signal);
-			const commitSha = state?.commit ?? await getRepoCommitSha(repo, requestedRef, signal);
-			const { tree } = state ?? await getRepoTree(repo, commitSha, signal);
-			const normalizedPath = path;
-			const grepTarget = resolveGrepTarget(tree, normalizedPath);
-			const fileMatcher = params.glob ? createGlobMatcher(params.glob) : null;
-			const filesToScan = grepTarget.files
-				.filter(filePath => !fileMatcher || fileMatcher(relativeToPath(filePath, grepTarget.filterBase)))
-				.sort(compareCaseInsensitive);
-			return await grepRepoViaGitHubRest(repo, commitSha, normalizedPath, grepTarget, filesToScan, params, fallbackReason, signal);
+			if (strategy === "archive" || signal?.aborted || error instanceof UnsafeRepoPathError) throw error;
+			return scan(error instanceof Error ? error.message : String(error));
 		}
 	},
 	renderCall(args, theme, context) {
@@ -422,8 +425,13 @@ const repoGrepTool = defineTool({
 export function registerRepoTools(pi: ExtensionAPI) {
 	pi.registerTool(repoFindTool);
 	pi.registerTool(repoCodeSearchTool);
-	pi.registerTool(repoListTool);
-	pi.registerTool(repoReadTool);
-	pi.registerTool(repoFindFilesTool);
-	pi.registerTool(repoGrepTool);
+	for (const tool of [repoListTool, repoReadTool, repoFindFilesTool, repoGrepTool]) {
+		pi.registerTool({ ...tool, async execute(id, params, signal, update, ctx) {
+			signal?.throwIfAborted();
+			return withActivity(getRepoCacheRoot(), async () => {
+				await prepareRepo(parseRepoLocatorInput((params as RepoPathParams).repo).repo);
+				return tool.execute(id, params, signal, update, ctx);
+			});
+		} });
+	}
 }

@@ -9,6 +9,7 @@ type Step = {
 	run?: string;
 	if?: string;
 	with?: Record<string, unknown>;
+	env?: Record<string, string>;
 	"continue-on-error"?: unknown;
 };
 
@@ -123,12 +124,22 @@ test("workflows keep least privilege, pinned actions and no untrusted interpolat
 	}
 });
 
-test("release publishes nothing to npm and uses only the GitHub token", () => {
+test("release checks the downloaded tarball and scopes the npm credential to publish only", () => {
 	const release = readWorkflow("release.yml");
 	const source = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
-	assert.doesNotMatch(source, /npm publish|NPM_TOKEN|NODE_AUTH_TOKEN/);
-	assert.ok(commands(release.jobs.release).includes("gh release create"));
-	assert.ok(source.includes("github.token"));
+	const steps = release.jobs.release.steps;
+	const publish = steps.findIndex(step => step.run?.includes("npm publish"));
+	assert.ok(publish > 0);
+	assert.deepEqual(steps[publish].env, { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" });
+	assert.equal(source.match(/secrets\.NPM_TOKEN/g)?.length, 1);
+	assert.equal(source.match(/npm publish/g)?.length, 1);
+	assert.match(steps[publish].run!, /npm publish "\$TARBALL" --access public --ignore-scripts --registry=https:\/\/registry.npmjs.org\//);
+	assert.doesNotMatch(steps[publish].run!, /echo|printenv|set -x|npm pack/);
+	assert.ok(steps.slice(0, publish).some(s => s.with?.["registry-url"] === "https://registry.npmjs.org/" && s.with?.["package-manager-cache"] === false));
+	const checks = steps.slice(0, publish).map(s => s.run).join("\n");
+	for (const guard of ["sha256sum --check", "package/package.json", "@zer020/pi-repos", "registry.npmjs.org", "dist.integrity"]) assert.ok(checks.includes(guard), guard);
+	assert.ok(steps.slice(publish + 1).some(s => s.run?.includes('gh release create "$TAG_NAME" "$TARBALL"')));
+	assert.doesNotMatch(commands(release.jobs.verify), /npm publish/);
 });
 
 test("workflows guarantee GNU tar and ripgrep for real archive and grep coverage", () => {

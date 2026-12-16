@@ -29,8 +29,17 @@ function main(argv) {
 	const [command, ...args] = argv;
 	try {
 		if (command === "tag") {
-			const file = new URL("../package.json", import.meta.url);
-			const version = JSON.parse(readFileSync(file, "utf8")).version;
+			const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+			const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
+			const { name, version } = pkg;
+			if (name !== "@zer020/pi-repos" || pkg.repository?.url !== "git+https://github.com/ZeR020/pi-repos.git" || pkg.private || pkg.publishConfig) {
+				console.error("::error::unexpected package identity or publish configuration");
+				return 1;
+			}
+			if ([lock, lock.packages?.[""]].some(entry => entry?.name !== name || entry.version !== version)) {
+				console.error("::error::package and lockfile disagree");
+				return 1;
+			}
 			const problem = tagProblem(args[0], version);
 			if (problem) {
 				console.error(`::error::${problem}`);
