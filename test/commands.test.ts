@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
+import { CombinedAutocompleteProvider, type SlashCommand } from "@earendil-works/pi-tui";
 import init from "../src/index.ts";
 import { getRepoCacheBase, prepareRepo, withActivity, writeJsonFile, writeRepoTreeCache } from "../src/store.ts";
 import { lookupSnapshot } from "../src/snapshot.ts";
@@ -27,9 +28,12 @@ async function fixture(t: TestContext) {
 		assert.equal(network, 0);
 	});
 	let handler!: (args: string, ctx: unknown) => Promise<void>;
-	const commands: string[] = [];
-	init({ registerTool() {}, registerCommand(name: string, spec: { handler: typeof handler }) { commands.push(name); handler = spec.handler; } } as never);
-	assert.deepEqual(commands, ["pi-repos"]);
+	const commands: SlashCommand[] = [];
+	init({ registerTool() {}, registerCommand(name: string, spec: Omit<SlashCommand, "name"> & { handler: typeof handler }) {
+		commands.push({ name, getArgumentCompletions: spec.getArgumentCompletions });
+		handler = spec.handler;
+	} } as never);
+	assert.deepEqual(commands.map(command => command.name), ["pi-repos"]);
 	const prompts: string[] = [];
 	async function run(args: string, answers: boolean[] = [], change?: () => Promise<void>) {
 		const messages: string[] = [];
@@ -39,7 +43,7 @@ async function fixture(t: TestContext) {
 		} });
 		return messages.join("\n");
 	}
-	return { root, parent, run, prompts };
+	return { root, parent, run, prompts, commands };
 }
 
 async function seed(root: string) {
@@ -65,6 +69,29 @@ async function seed(root: string) {
 		for (const file of sentinels) assert.equal(await readFile(file, "utf8"), "untouched");
 	} };
 }
+
+test("/pi-repos offers and filters cache actions without running them", async t => {
+	const { commands, parent, root, prompts } = await fixture(t);
+	const provider = new CombinedAutocompleteProvider(commands, parent);
+	const suggest = (line: string) => provider.getSuggestions([line], 0, line.length, { signal: t.signal });
+	const menu = await suggest("/pi-repos ");
+	assert.ok(menu);
+	assert.deepEqual(menu.items.map(item => item.label), ["cache", "clear"]);
+	assert.match(menu.items[0].description ?? "", /usage/i);
+	assert.match(menu.items[1].description ?? "", /confirm/i);
+	for (const [prefix, action] of [["ca", "cache"], ["cl", "clear"], [" CL", "clear"]]) {
+		const line = `/pi-repos ${prefix}`;
+		const result = await suggest(line);
+		assert.ok(result);
+		assert.deepEqual(result.items.map(item => item.value), [action]);
+		const applied = provider.applyCompletion([line], 0, line.length, result.items[0], result.prefix);
+		assert.equal(applied.lines[0].trimEnd(), `/pi-repos ${action}`);
+	}
+	assert.equal(await suggest("/pi-repos other"), null);
+	assert.equal(await suggest("/pi-repos clear "), null);
+	assert.deepEqual(prompts, []);
+	await assert.rejects(stat(root), { code: "ENOENT" });
+});
 
 test("UI-only usage and empty cache", async t => {
 	const f = await fixture(t);

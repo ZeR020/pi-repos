@@ -1,6 +1,6 @@
 {
   "name": "@zer020/pi-repos",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Read and search GitHub repositories as if local in Pi: find repos, code examples, files, and grep cached archives.",
   "author": "ZeR020",
   "license": "MIT",
