@@ -1,7 +1,7 @@
 import type { GitHubTreeResponse, GrepTarget } from "./types.ts";
 
 export function normalizeRepoPath(path: string | undefined): string {
-	return (path ?? "").replace(/^\/+|\/+$/g, "").trim();
+	return (path ?? "").replace(/^\/+|\/+$/g, "");
 }
 
 export function encodePath(path: string): string {

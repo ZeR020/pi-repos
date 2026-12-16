@@ -1,6 +1,6 @@
 {
-  "name": "pi-repos",
-  "version": "0.2.0",
+  "name": "@zer020/pi-repos",
+  "version": "0.3.0",
   "description": "Read and search GitHub repositories as if local in Pi: find repos, code examples, files, and grep cached archives.",
   "author": "ZeR020",
   "license": "MIT",
@@ -54,6 +54,11 @@
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "semver": "7.8.6",
+    "undici": "8.14.1"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.4.0",

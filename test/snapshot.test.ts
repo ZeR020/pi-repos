@@ -295,6 +295,108 @@ test("a pointer to an incomplete generation is ignored", async () => {
 	assert.equal(await readFile(join(incompleteGeneration, "partial.txt"), "utf8"), "PARTIAL");
 });
 
+test("file-only session overlaps archive grep without mixing commits or persisting partial files", async () => {
+	const root = await makeCacheDir();
+	const archive = await buildArchive(root, "other", { "file.txt": "COMPLETE" });
+	const { default: init } = await import("../src/index.ts");
+	let read!: (id: string, params: unknown, signal: undefined, update: undefined, ctx: unknown) => Promise<{ content: { text: string }[] }>;
+	init({ registerTool(tool: { name: string; execute: typeof read }) { if (tool.name === "repo_read") read = tool.execute; }, registerCommand() {} } as never);
+	const run = async (ref: string) => (await read("read", { repo: "fixture/shared", path: "file.txt", ref }, undefined, undefined, { cwd: root })).content[0].text;
+	let calls = 0;
+	let release!: () => void;
+	let start!: () => void;
+	const pending = new Promise<void>(resolve => { start = resolve; });
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	globalThis.fetch = async input => {
+		if (String(input).includes("/git/trees/")) return Response.json({ truncated: false, tree: [{ type: "blob", mode: "100644", path: "file.txt" }] });
+		assert.match(String(input), /contents/);
+		if (++calls >= 2) { start(); await gate; }
+		return Response.json({ type: "file", encoding: "base64", content: Buffer.from("SINGLE").toString("base64") });
+	};
+	assert.equal(await run(commit), "SINGLE");
+	assert.ok(!(await readdir(process.env.PI_REPOS_CACHE_DIR!, { recursive: true })).some(name => name.includes("file.txt") || name.includes(commit)));
+	const concurrent = run("b".repeat(40));
+	await pending;
+	const same = run(commit);
+	await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+		import init from './src/index.ts';
+		let grep, handler;
+		init({ registerCommand(_, spec){ handler = spec.handler; }, registerTool(t){ if(t.name === 'repo_grep') grep=t; } });
+		globalThis.fetch = async url => {
+			if (!String(url).includes('/tarball/${commit}')) throw Error(String(url));
+			return new Response(Buffer.from('${Buffer.from(archive).toString("base64")}','base64'));
+		};
+		const result = await grep.execute('g',{repo:'fixture/shared',ref:'${commit}',pattern:'COMPLETE',strategy:'archive'});
+		if(result.details.matches !== 1) throw Error('missing archive result');
+		let notice;
+		await handler('clear', { hasUI:true, ui:{ confirm:async()=>true, notify:msg=>notice=msg } });
+		if(!/busy/i.test(notice)) throw Error('other session still reading: '+notice);
+	`]);
+	release();
+	assert.equal(await concurrent, "SINGLE");
+	assert.equal(await same, "SINGLE");
+	assert.equal(await run(commit), "COMPLETE");
+	assert.equal(calls, 3);
+	await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+		import init from './src/index.ts';
+		let handler, notice;
+		init({ registerCommand(_, spec){ handler = spec.handler; }, registerTool(){} });
+		await handler('clear', { hasUI:true, ui:{ confirm:async()=>true, notify:msg=>notice=msg } });
+		if(!/removed.*failed 0/i.test(notice)) throw Error('failed clear: '+notice);
+	`]);
+	assert.equal(await run(commit), "SINGLE");
+	assert.equal(calls, 4);
+});
+test("public snapshot creators coordinate across processes and recheck completed paths", async () => {
+	const root = await makeCacheDir();
+	const repo = { owner: "Fixture", name: "Race" };
+	const archive = await buildArchive(root, "race", { "file.txt": "winner" });
+	const worker = `
+		import { getRepoSnapshot } from './src/snapshot.ts';
+		globalThis.fetch = async () => {
+			console.log('download');
+			await new Promise(resolve => setTimeout(resolve, 200));
+			return new Response(Buffer.from('${Buffer.from(archive).toString("base64")}','base64'));
+		};
+		console.log((await getRepoSnapshot({owner:'fixture',name:'race'}, '${commit}', new AbortController().signal)).path);
+	`;
+	const runs = await Promise.all([1, 2].map(() => execFileAsync(process.execPath, ["--input-type=module", "-e", worker])));
+	assert.equal(runs.filter(r => r.stdout.includes("download")).length, 1);
+	const { getRepoSnapshot } = await import("../src/snapshot.ts");
+	globalThis.fetch = async () => new Response(archive);
+	const hit = await getRepoSnapshot(repo, commit);
+	for (const run of runs) assert.equal(run.stdout.trim().split("\n").at(-1), hit.path);
+	await fsp.rm(hit.path, { recursive: true });
+	const next = await getRepoSnapshot(repo, commit);
+	assert.notEqual(next.path, hit.path);
+	assert.equal(await readFile(join(next.path, "file.txt"), "utf8"), "winner");
+});
+
+test("waiter abort does not start work; creator abort lets another caller finish", { timeout: 5000 }, async t => {
+	const root = await makeCacheDir();
+	const repo = { owner: "fixture", name: "cancel-race" };
+	const archive = await buildArchive(root, "restart", { "file.txt": "winner" });
+	const { getRepoSnapshot } = await import("../src/snapshot.ts");
+	let requests = 0;
+	let notify!: () => void;
+	const started = new Promise<void>(resolve => { notify = resolve; });
+	globalThis.fetch = async (_url, init) => ++requests === 1 ? new Promise((_, reject) => {
+		init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+		notify();
+	}) : new Response(archive);
+	const creator = new AbortController();
+	const first = getRepoSnapshot(repo, commit, creator.signal);
+	await started;
+	const waiter = new AbortController();
+	const second = getRepoSnapshot(repo, commit, waiter.signal);
+	const survivor = getRepoSnapshot(repo, commit);
+	await new Promise(resolve => setTimeout(resolve, 60));
+	waiter.abort();
+	creator.abort();
+	await Promise.all([assert.rejects(first, { name: "AbortError" }), assert.rejects(second, { name: "AbortError" })]);
+	assert.equal(await readFile(join((await survivor).path, "file.txt"), "utf8"), "winner");
+	assert.equal(requests, 2);
+});
 test("a creator that loses the publication race does not make the winner unreadable", async () => {
 	const root = await makeCacheDir();
 	const repo = { owner: "fixture", name: "publish-race" };

@@ -37,9 +37,8 @@ function cachePromise<T>(cache: Map<string, Promise<T>>, key: string, create: ()
 	if (existing) return existing;
 	const pending = create();
 	cache.set(key, pending);
-	void pending.catch(() => {
-		if (cache.get(key) === pending) cache.delete(key);
-	});
+	const release = () => { if (cache.get(key) === pending) cache.delete(key); };
+	void pending.then(release, release);
 	return pending;
 }
 
@@ -70,6 +69,7 @@ export async function githubFetch(
 	if (token) headers.Authorization = `Bearer ${token}`;
 	const url = path.startsWith("http://") || path.startsWith("https://") ? path : `${GITHUB_API_URL}${path}`;
 	const response = await fetch(url, { headers, signal });
+	throwIfAborted(signal);
 	if (!response.ok) {
 		const errorText = await response.text();
 		throw new Error(formatGitHubApiError(response, errorText));
@@ -211,7 +211,7 @@ export async function getRepoMetadata(repo: GitHubRepo, signal?: AbortSignal): P
 
 async function fetchRepoMetadata(repo: GitHubRepo, signal?: AbortSignal): Promise<GitHubRepoMetadata> {
 	const metadata = await githubJson<GitHubRepoMetadata>(`/repos/${repo.owner}/${repo.name}`, undefined, undefined, signal);
-	void writeRepoMetadataCache(repo, metadata.default_branch);
+	await writeRepoMetadataCache(repo, metadata.default_branch);
 	return metadata;
 }
 
@@ -233,14 +233,15 @@ export async function getRepoTree(repo: GitHubRepo, ref?: string, signal?: Abort
 
 async function fetchRepoTree(repo: GitHubRepo, resolvedRef: string, signal?: AbortSignal): Promise<{ ref: string; tree: GitHubTreeResponse }> {
 	const cachedTree = await readRepoTreeCache(repo, resolvedRef);
-	if (cachedTree) return { ref: resolvedRef, tree: cachedTree };
+	if (cachedTree && !cachedTree.truncated) return { ref: resolvedRef, tree: cachedTree };
 	const tree = await githubJson<GitHubTreeResponse>(
 		`/repos/${repo.owner}/${repo.name}/git/trees/${encodeURIComponent(resolvedRef)}?recursive=1`,
 		undefined,
 		undefined,
 		signal,
 	);
-	if (looksLikeCommitSha(resolvedRef)) void writeRepoTreeCache(repo, resolvedRef, tree);
+	if (tree.truncated !== false) throw new Error("Incomplete GitHub tree (truncated); narrow the search or use archive grep.");
+	if (looksLikeCommitSha(resolvedRef)) await writeRepoTreeCache(repo, resolvedRef, tree);
 	return { ref: resolvedRef, tree };
 }
 
@@ -251,7 +252,22 @@ export async function getRepoFileText(repo: GitHubRepo, ref: string, path: strin
 	return cachePromise(repoFileCache, `${repoKey(repo)}@${ref}:${normalizedPath}`, () => fetchRepoFileText(repo, ref, normalizedPath));
 }
 
-async function fetchRepoFileText(repo: GitHubRepo, ref: string, normalizedPath: string, signal?: AbortSignal): Promise<string> {
+// Walk direct trees rather than trusting Contents (1,000-entry cap and symlink dereferencing).
+export async function directoryEntries(repo: GitHubRepo, commit: string, path: string, signal?: AbortSignal) {
+	let sha = commit;
+	const parts = path ? path.split("/") : [];
+	for (let depth = 0; ; depth++) {
+		const tree = await githubJson<GitHubTreeResponse>(`/repos/${repoKey(repo)}/git/trees/${sha}`, undefined, undefined, signal);
+		if (tree.truncated !== false) throw new Error("Incomplete directory: GitHub tree truncated");
+		if (depth === parts.length) return tree.tree;
+		const child = tree.tree.find(entry => entry.path === parts[depth]);
+		if (child?.type !== "tree" || !child.sha || !looksLikeCommitSha(child.sha)) throw new Error(`Not a safe directory: ${path}`);
+		sha = child.sha;
+	}
+}
+
+export async function getRepoFileBytes(repo: GitHubRepo, ref: string, normalizedPath: string, signal?: AbortSignal, charge?: () => void): Promise<Buffer> {
+	charge?.();
 	const contentsPath = `/repos/${repo.owner}/${repo.name}/contents/${encodePath(normalizedPath)}?ref=${encodeURIComponent(ref)}`;
 	const result = await githubJson<GitHubContentFile | GitHubContentObject>(
 		contentsPath,
@@ -264,15 +280,21 @@ async function fetchRepoFileText(repo: GitHubRepo, ref: string, normalizedPath: 
 		throw new Error(`${normalizedPath} is not a file.`);
 	}
 	if (typeof file.content === "string" && file.content.length > 0 && file.encoding === "base64") {
-		return Buffer.from(file.content.replace(/\n/g, ""), "base64").toString("utf8");
+		return Buffer.from(file.content, "base64");
 	}
-	if (file.size === 0) return "";
-	// Files above 1 MB have no inline content; re-read the same endpoint as raw text.
-	const rawResponse = await githubFetch(contentsPath, "application/vnd.github.raw", undefined, signal);
-	return rawResponse.text();
+	if (file.size === 0) return Buffer.alloc(0);
+	charge?.();
+	const raw = await githubFetch(contentsPath, "application/vnd.github.raw", undefined, signal);
+	return Buffer.from(await raw.arrayBuffer());
+}
+
+async function fetchRepoFileText(repo: GitHubRepo, ref: string, path: string, signal?: AbortSignal) {
+	return (await getRepoFileBytes(repo, ref, path, signal)).toString("utf8");
 }
 
 export async function getRepoCommitSha(repo: GitHubRepo, ref: string, signal?: AbortSignal): Promise<string> {
+	throwIfAborted(signal);
+	if (looksLikeCommitSha(ref)) return ref.toLowerCase();
 	if (signal) return fetchRepoCommitSha(repo, ref, signal);
 	return cachePromise(repoCommitCache, `${repoKey(repo)}@${ref}`, () => fetchRepoCommitSha(repo, ref));
 }
@@ -285,7 +307,7 @@ export async function fetchRepoCommitSha(repo: GitHubRepo, ref: string, signal?:
 		undefined,
 		signal,
 	);
+	if (!looksLikeCommitSha(commit.sha)) throw new Error("Invalid GitHub commit");
 	await writeRepoRefCache(repo, ref, commit.sha);
-	repoCommitCache.set(`${repoKey(repo)}@${ref}`, Promise.resolve(commit.sha));
 	return commit.sha;
 }

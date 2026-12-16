@@ -5,7 +5,7 @@ import { createGlobMatcher, formatReadOutput, formatRepoSearchDescription, norma
 
 test("registers repo tools", () => {
 	const tools: Array<{ name: string }> = [];
-	piReposExtension({ registerTool: (tool: { name: string }) => tools.push(tool) } as never);
+	piReposExtension({ registerCommand() {}, registerTool: (tool: { name: string }) => tools.push(tool) } as never);
 	assert.deepEqual(tools.map(tool => tool.name), [
 		"repo_find",
 		"repo_code_search",

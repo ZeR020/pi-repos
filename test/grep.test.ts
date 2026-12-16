@@ -78,6 +78,21 @@ test("runRipgrepChunk never exceeds the requested match limit", async () => {
 	assert.equal(result?.matchLimitReached, true);
 });
 
+test("JS and REST agree with ripgrep on empty files, terminators and real blank lines", async t => {
+	const original = globalThis.fetch;
+	t.after(() => { globalThis.fetch = original; });
+	for (const [body, expected] of [["hello\n", []], ["", []], ["\n", [1]], ["hello\n\n", [2]], ["\nhello\n\n\n", [1, 3, 4]]] as const) {
+		const path = await createSnapshotFile({ "file.txt": body });
+		const params = { repo: "fixture/blank", pattern: "^$" };
+		const files = ["file.txt"];
+		const rg = await runRipgrepChunk(path, params, files, new Set(files), 10);
+		assert.deepEqual(rg?.matches.map(m => m.lineNumber), expected);
+		const js = await grepSnapshotWithJavaScript({ path, commit: "a".repeat(40) }, params, files, 10);
+		globalThis.fetch = async () => Response.json({ type: "file", encoding: "base64", content: Buffer.from(body).toString("base64"), size: body.length });
+		const rest = await grepRepoViaGitHubRest({ owner: "fixture", name: "blank" }, "main", "", { files, filterBase: "", isDirectorySearch: true }, files, params);
+		assert.deepEqual([js.matches.map(m => m.lineNumber), rest.details.matches], [expected, expected.length]);
+	}
+});
 test("regex, literal, and ignore-case searches keep their meaning", async () => {
 	const directory = await createSnapshotFile({ "sample.txt": "axb\na.b\n" });
 	const regex = await runRipgrepChunk(directory, { repo: "fixture/regex", pattern: "a.b" }, ["sample.txt"], new Set(["sample.txt"]), 10);

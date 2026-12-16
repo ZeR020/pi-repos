@@ -14,6 +14,7 @@ export type GitHubRepoMetadata = { default_branch: string };
 export type GitHubCommitResponse = { sha: string };
 
 export type RepoGrepParams = {
+	strategy?: "auto" | "files" | "archive";
 	repo: string;
 	pattern: string;
 	ref?: string;
@@ -138,6 +139,8 @@ export type GitHubContentFile = {
 export type GitHubTreeEntry = {
 	path: string;
 	type: "blob" | "tree" | "commit";
+	mode?: string;
+	sha?: string;
 	size?: number;
 };
 
