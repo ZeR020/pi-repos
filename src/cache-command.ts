@@ -161,8 +161,17 @@ async function mutate(item: Entry, parents: Map<string, string>, work: (path: st
 	} finally { await handle?.close(); }
 }
 export function registerCacheCommand(pi: ExtensionAPI) {
+	const actions = [
+		{ value: "cache", label: "cache", description: "Show cache usage and largest repositories" },
+		{ value: "clear", label: "clear", description: "Clear verified cache data after confirmation" },
+	];
 	pi.registerCommand("pi-repos", {
 		description: "Inspect or clear pi-repos caches",
+		getArgumentCompletions(prefix) {
+			const query = prefix.trimStart().toLowerCase();
+			const matches = actions.filter(action => action.value.startsWith(query));
+			return matches.length ? matches : null;
+		},
 		async handler(args, ctx) {
 			if (!ctx.hasUI) return;
 			const action = args.trim();
